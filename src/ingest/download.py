@@ -15,7 +15,9 @@ any non-200 response and report it to a human, or the IP gets firewalled. So:
   policy asks for at least 15 minutes after a 503); OutageLog writes the STOP
   file only after several outages in a row;
 * only network-level failures (timeouts, dropped connections) are retried, with
-  exponential backoff;
+  exponential backoff. If CelesTrak still cannot be reached, it counts as an
+  outage (UnreachableError: the run ends, cool-down, exit 0); after several in a
+  row the job fails (exit 1) but writes no STOP file, as no answer was refused;
 * every request is recorded in a fetch log so a source is never downloaded more
   often than its minimum interval, even when the download was rejected.
 """
@@ -78,6 +80,10 @@ class CoolingDownError(RuntimeError):
 
 class NetworkError(RuntimeError):
     pass
+
+
+class UnreachableError(NetworkError):
+    """CelesTrak could not be reached after the retries: an outage, so a cool-down."""
 
 
 class StoppedError(RuntimeError):
@@ -172,7 +178,13 @@ class PoliteClient:
                 raise
             except NetworkError as exc:
                 if attempt == attempts:
-                    log.error("network error, giving up", extra={"url": url, "error": str(exc)})
+                    count = self.outages.add(self.clock() + timedelta(minutes=self.settings.outage_cooldown_min))
+                    log.error(
+                        "network error, giving up; no requests until the cool-down passes",
+                        extra={"url": url, "error": str(exc), "outages_in_a_row": count},
+                    )
+                    if count < self.settings.max_outages:
+                        raise UnreachableError(str(exc)) from exc
                     raise
                 delay = BACKOFF_BASE_S * 2 ** (attempt - 1)
                 log.warning(
@@ -253,7 +265,10 @@ class OutageLog:
         return count
 
     def clear(self) -> None:
-        self.path.unlink(missing_ok=True)
+        # Emptied, not deleted: the archive push uploads files but never deletes
+        # them, so a deleted file would come back with the old count.
+        if self._load():
+            self.path.write_text("{}")
 
 
 class FetchLog:
