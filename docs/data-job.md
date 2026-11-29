@@ -35,8 +35,16 @@ minutes (the policy asks for at least 15 after a 503). The source that got the 5
 still counts against its interval. Only after `PERIGEE_MAX_OUTAGES` (6) outages in a
 row does the job write a STOP file ("6 outages in a row"); then check that
 celestrak.org is up and delete it. The count is in `state/outage.json`; any
-successful download clears it. A STOP file or cool-down no longer uses up a source's
-interval in the fetch log.
+successful download resets it (the file is emptied, not deleted: the archive push
+never deletes files). A STOP file or cool-down no longer uses up a source's interval in
+the fetch log.
+
+CelesTrak **unreachable** (timeouts, refused connections after the retries; one
+runner on 29 November 2026) counts as an outage too: the run ends without asking the
+other sources, `unavailable`, exit 0, and the same cool-down. After
+`PERIGEE_MAX_OUTAGES` in a row the job fails (exit 1, `network_error`) so the problem is
+seen, but writes no STOP file, since no answer was refused: it resumes by itself once
+CelesTrak can be reached.
 
 ## The PC fallback
 
@@ -113,8 +121,9 @@ The job refuses to upload if the dataset is public.
 
 | Job error | Meaning | What to do |
 |---|---|---|
+| exit 1, `network_error` | CelesTrak could not be reached for 6 runs in a row (no STOP file) | Check that celestrak.org answers from elsewhere; the job resumes by itself when it can reach it. If only GitHub cannot, use the PC fallback. |
 | exit 1, "download was rejected" | A file failed validation; it is in `quarantine/` in the dataset and the last good data is kept | Look at the log's `rejected_by_reason`. Usually transient; the next due run retries. |
-| `unavailable` / `skipped` (exit 0) | CelesTrak was down (502/503/504), or a cool-down after that is running | Nothing: the job resumes by itself. |
+| `unavailable` / `skipped` (exit 0) | CelesTrak was down (502/503/504) or unreachable, or a cool-down after that is running | Nothing: the job resumes by itself. |
 | exit 2, "CelesTrak refused" | CelesTrak returned a non-200 other than an outage, or 6 outages in a row (or an earlier refusal's STOP file exists). **No further requests are made.** | Read `state/STOP_CELESTRAK` in the dataset, check CelesTrak's [usage policy](https://celestrak.org/usage-policy.php) and the URL, then delete that file in the dataset to resume. |
 | "Set secret HF_TOKEN..." | Setup incomplete | Steps 2-3 above. |
 | "dataset ... is public" | The dataset's visibility is public | Make it private in the dataset settings. |

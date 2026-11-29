@@ -25,6 +25,7 @@ from src.ingest.download import (
     PoliteClient,
     StoppedError,
     UnavailableError,
+    UnreachableError,
 )
 from src.ingest.parse import SchemaError, parse_gp, parse_satcat, parse_space_weather
 from src.ingest.sources import GP, SATCAT, SPACE_WEATHER, Source, all_sources
@@ -236,8 +237,9 @@ def run_data(
                 outcomes.append(SourceOutcome(source.name, "refused", latest, f"{streak} not-updated answers in a row"))
             else:
                 outcomes.append(SourceOutcome(source.name, "not_updated", latest, f"{streak} in a row"))
-        except UnavailableError as exc:
-            # A server outage: no more requests this run, then a cool-down (client).
+        except (UnavailableError, UnreachableError) as exc:
+            # A server outage, or CelesTrak unreachable: no more requests this run,
+            # then a cool-down (client).
             halted = True
             latest = archive.latest_snapshot(settings.raw_dir, source.name)
             outcomes.append(SourceOutcome(source.name, "unavailable", latest, str(exc)))
@@ -253,6 +255,8 @@ def run_data(
             halted = True
             outcomes.append(SourceOutcome(source.name, "stopped", detail=str(exc)))
         except NetworkError as exc:
+            # Unreachable for several runs in a row: fail the job (exit 1), no STOP file.
+            halted = True
             outcomes.append(SourceOutcome(source.name, "network_error", detail=str(exc)))
 
     build_latest(settings)

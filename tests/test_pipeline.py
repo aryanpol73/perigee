@@ -103,15 +103,14 @@ def test_http_refusal_halts_all_requests(settings, good_responses):
     assert fetcher.calls == [SATCAT_URL]
 
 
-def test_network_error_is_reported_and_other_sources_continue(settings, good_responses):
+def test_unreachable_celestrak_ends_the_run_without_failing(settings, good_responses):
+    # 29 Nov 2026: a runner could not reach CelesTrak at all (timeouts on every source).
     fetcher = FakeFetcher(good_responses)
-    fetcher.responses[SATCAT_URL] = NetworkError("connection reset")
+    fetcher.responses[SATCAT_URL] = NetworkError("timed out")
     outcomes = _run(settings, fetcher)
-    assert _status(outcomes) == {
-        "satcat": "network_error",
-        "space_weather": "fetched",
-        "gp": "fetched",
-    }
+    assert _status(outcomes) == {"satcat": "unavailable", "space_weather": "skipped", "gp": "skipped"}
+    assert fetcher.calls == [SATCAT_URL] * settings.http_max_attempts  # retried, then nothing else
+    assert not (settings.state_dir / "STOP_CELESTRAK").exists()
 
 
 def test_offline_run_makes_no_requests(settings, good_responses):
@@ -237,7 +236,7 @@ def test_outage_503_cools_down_and_resumes_without_a_human(settings, good_respon
     fetcher.responses[SATCAT_URL] = good_responses[SATCAT_URL]
     outcomes = _run_at(settings, fetcher, NOW + timedelta(hours=1, minutes=5))
     assert _status(outcomes) == {"satcat": "cached", "space_weather": "fetched", "gp": "fetched"}
-    assert not (settings.state_dir / "outage.json").exists()
+    assert (settings.state_dir / "outage.json").read_text() == "{}"  # count reset (emptied, see OutageLog.clear)
 
 
 def test_outage_exit_code_is_zero(settings, good_responses, monkeypatch):
@@ -262,3 +261,42 @@ def test_many_outages_in_a_row_stop_for_a_human(settings, good_responses):
     assert statuses == ["unavailable"] * (settings.max_outages - 1) + ["refused"]
     stop = (settings.state_dir / "STOP_CELESTRAK").read_text()
     assert f"{settings.max_outages} outages in a row" in stop
+
+
+def test_unreachable_cools_down_then_resumes_with_the_count_reset(settings, good_responses):
+    fetcher = FakeFetcher(good_responses)
+    fetcher.responses[SATCAT_URL] = NetworkError("timed out")
+    _run_at(settings, fetcher, NOW)
+    fetcher.calls.clear()
+    assert set(_status(_run_at(settings, fetcher, NOW + timedelta(minutes=30))).values()) <= {"cached", "skipped"}
+    assert fetcher.calls == []  # inside the cool-down
+
+    outcomes = _run_at(settings, fetcher, NOW + timedelta(hours=1, minutes=5))
+    assert outcomes["space_weather"].status == "fetched" and outcomes["gp"].status == "fetched"
+    assert (settings.state_dir / "outage.json").read_text() == "{}"
+
+
+def test_unreachable_many_runs_in_a_row_fails_the_job_but_writes_no_stop_file(settings, good_responses):
+    fetcher = FakeFetcher(good_responses)
+    fetcher.responses[STATIONS_URL] = NetworkError("timed out")
+    statuses = [
+        _run_at(settings, fetcher, NOW + timedelta(hours=2 * k))["gp"].status for k in range(settings.max_outages)
+    ]
+    assert statuses == ["unavailable"] * (settings.max_outages - 1) + ["network_error"]
+    assert not (settings.state_dir / "STOP_CELESTRAK").exists()
+
+    # Reachable again: it resumes by itself.
+    fetcher.responses[STATIONS_URL] = good_responses[STATIONS_URL]
+    later = NOW + timedelta(hours=2 * settings.max_outages + 1)
+    assert _run_at(settings, fetcher, later)["gp"].status == "fetched"
+
+
+def test_outage_count_reset_survives_the_archive_push(settings, good_responses):
+    # push uploads state files but never deletes them: the reset must be a file.
+    fetcher = FakeFetcher(good_responses)
+    fetcher.responses[SATCAT_URL] = HttpStatusError(SATCAT_URL, 503, OUTAGE)
+    _run_at(settings, fetcher, NOW)
+    fetcher.responses[SATCAT_URL] = good_responses[SATCAT_URL]
+    _run_at(settings, fetcher, NOW + timedelta(hours=13))
+    path = settings.state_dir / "outage.json"
+    assert path.exists() and path.read_text() == "{}"
